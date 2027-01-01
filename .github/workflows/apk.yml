@@ -386,6 +386,8 @@ jobs:
 
       - name: APK
         id: apk
+        env:
+          VERSION_NAME: "0.11-duo"
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
