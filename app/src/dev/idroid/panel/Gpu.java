@@ -86,7 +86,7 @@ final class Gpu {
         }
 
         static DriverMode current(Context c) {
-            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, AUTO.name());
+            String saved = WatchSettings.string(c, PREF, AUTO.name());
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
         }
@@ -132,7 +132,7 @@ final class Gpu {
         }
 
         static TurnipMode current(Context c) {
-            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, SAFE.name());
+            String saved = WatchSettings.string(c, PREF, SAFE.name());
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return SAFE; }
         }
@@ -161,7 +161,8 @@ final class Gpu {
         }
 
         DriverPolicy(Device device, DriverMode driver, TurnipMode turnip, File home) {
-            this(device, driver, turnip, device != Device.MAC && new File(home, "gpu-apps-only").exists());
+            this(device, driver, turnip, device != Device.MAC && device != Device.VISION
+                    && new File(home, "gpu-apps-only").exists());
         }
     }
 
@@ -169,7 +170,7 @@ final class Gpu {
     private static final String CPU_PREF = "cpu_rendering";
 
     static boolean cpuChosen(Context c) {
-        return c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean(CPU_PREF, false);
+        return Device.current(c) != Device.VISION && WatchSettings.flag(c, CPU_PREF, false);
     }
 
     static void chooseCpu(Context c, boolean on) {
@@ -185,31 +186,55 @@ final class Gpu {
      * GPU out on purpose.
      */
     static boolean cpuAllowed(Context c, File home) {
-        return cpuChosen(c) || new File(home, "no-gpu").exists();
+        return Device.current(c) != Device.VISION && (cpuChosen(c) || new File(home, "no-gpu").exists());
+    }
+
+    static final class Launch {
+        static final Launch NONE = new Launch(null, Collections.emptyList(), null);
+        final Process displayHost;  // null if the CPU still draws the screen
+        final List<String> options;
+        /** Effective phone display chosen for the winning attempt (e.g. 2× on small-floor Auto). */
+        final PhoneDisplay display;
+
+        Launch(Process displayHost, List<String> options) {
+            this(displayHost, options, null);
+        }
+
+        Launch(Process displayHost, List<String> options, PhoneDisplay display) {
+            this.displayHost = displayHost;
+            this.options = options;
+            this.display = display;
+        }
+    }
+
+    /**
+     * Selects the phone display mode for an attempt: CPU-rendering modes always use {@code lighter},
+     * and small-floor/adapter GPU attempts also step down to {@code lighter} when Rendering quality
+     * is Auto (matching {@link #capsAutoRefreshTo60}). Explicit user scales or command-line display
+     * overrides pass {@code autoQuality = false} and keep {@code display}.
+     */
+    static PhoneDisplay displayForAttempt(Attempt a, PhoneDisplay display, PhoneDisplay lighter,
+                                          boolean autoQuality) {
+        if (a != null && a.probe.cpuRendering()) return lighter;
+        if (autoQuality && a != null && a.small && lighter != null) return lighter;
+        return display;
     }
 
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start. See attempts() for driver and compositor selection.
-     * `lighter`: the iPhone's picture where the CPU draws it (Probe.cpuRendering), the one a
-     * host for the wallpapers alone is told of.
-     */
-    static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter, boolean enableCamera) {
-        return start(c, home, display, lighter, enableCamera, null);
-    }
-
-    /**
-     * Same as {@link #start(Context, File, PhoneDisplay, PhoneDisplay, boolean)}, running {@code beforeOptions}
-     * (if non-null) before selecting the panel mode when it comes from the guest identity file
+     * `lighter`: the iPhone's picture where the CPU draws it (Probe.cpuRendering) or where an
+     * Auto-quality boot settles on a small-floor/adapter GPU attempt.
+     * Runs beforeOptions (if non-null) before selecting the panel mode when it comes from the guest identity file
      * (iPad), and otherwise after gpu-host is listening and before inspecting root state
      * (wallpaper cache and camera provider) so guest preparation can overlap Vulkan startup.
      */
-    static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
-            boolean enableCamera, Runnable beforeOptions) {
-        if (!supportsHost()) return Collections.emptyList();
+    static Launch start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
+            boolean autoQuality, boolean enableCamera, Runnable beforeOptions) {
+        if (!supportsHost()) return Launch.NONE;
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
-        if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
+        if (!host.exists() || new File(home, "no-gpu").exists()) return Launch.NONE;
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
@@ -217,10 +242,12 @@ final class Gpu {
             Device device = policy.device;
             File bundleDst = new File(home, "root/System/Library/Extensions/reims-graphics.bundle");
             String bundleAsset = device == Device.WATCH ? WATCH_BUNDLE : device == Device.MAC ? MAC_BUNDLE : BUNDLE;
-            if (!installBundle(c, bundleAsset, bundleDst)) {
+            if (device.tvos() || device == Device.VISION) {
+                if (!installConvertedBundle(c, device, dir, bundleDst)) return Launch.NONE;
+            } else if (!installBundle(c, bundleAsset, bundleDst)) {
                 boolean hasMacBundle = device == Device.MAC
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
-                if (!hasMacBundle) return Collections.emptyList();
+                if (!hasMacBundle) return Launch.NONE;
             }
             invalidateStaleCache(c, dir, host, bundleDst);
             // Inspect the previous boot's log before clearing it (preferTurnip).
@@ -239,8 +266,11 @@ final class Gpu {
                 // host's options (-v, --trace: a line for each command buffer), after
                 // the driver's, so that they can change them. Production boots omit -v.
                 List<String> cmd = a.command(libs, host, policy.turnip);
+                if (device == Device.VISION) Collections.addAll(cmd,
+                        "--env", "IDROID_SHARED_TEXTURES=1",
+                        "--env", "IDROID_VISION_MONO=1");
                 cmd.addAll(hostFlags(home));
-                PhoneDisplay drawn = a.probe.cpuRendering() ? lighter : display;
+                PhoneDisplay drawn = displayForAttempt(a, display, lighter, autoQuality);
                 cmd.add("--hold-clock");  // the GPU's clock up from the touch (gpu_clock.hpp)
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them. The Duo's are of one size, the larger of its two panels (PanelConfig);
@@ -282,10 +312,11 @@ final class Gpu {
                         }
                     }
                     if (a.probe == Probe.SERVICES)
-                        return serviceOptions(home, socket, true, device == Device.PHONE && enableCamera);
+                        return new Launch(null, serviceOptions(home, socket, true,
+                                device == Device.PHONE && enableCamera), drawn);
                     List<String> o = options(c, home, socket, device, a, enableCamera);
                     if (probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
-                    return o;
+                    return new Launch(probe == Probe.APPS ? null : p, o, drawn);
                 }
                 if (p.isAlive()) timedOut = true;
                 boolean ended = end(p);
@@ -297,7 +328,7 @@ final class Gpu {
         } catch (IOException | InterruptedException e) {
             Log.w(TAG, "GPU host startup failed", e);
         }
-        return Collections.emptyList();
+        return Launch.NONE;
     }
 
     static boolean needsIdentityPanel(Device device, PhoneDisplay display) {
@@ -460,8 +491,12 @@ final class Gpu {
 
     /** Without the attempts that leave iOS drawn on the CPU (a host for the wallpapers alone), unless allowed. */
     static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly, boolean cpu) {
-        List<Attempt> order = attempts(device, drivers, shim, appsOnly);
-        if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
+        List<Attempt> order = attempts(device, drivers, shim, appsOnly && device != Device.VISION);
+        // APPS still disables Metal for backboardd. Both backboardd and
+        // wakeboardd need it for the simulated headset's display.
+        if (device == Device.VISION)
+            order.removeIf(a -> a.probe != Probe.YES && a.probe != Probe.EXPERIMENTAL);
+        else if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
         return order;
     }
 
@@ -496,7 +531,7 @@ final class Gpu {
                 && drivers.indexOf(Driver.PANVK) < drivers.indexOf(Driver.SYSTEM);
         if (device != Device.WATCH) {
             for (Driver driver : drivers) {
-                if (driver == Driver.SYSTEM && (device == Device.PHONE || device == Device.PAD))
+                if (driver == Driver.SYSTEM && (device == Device.PHONE || device == Device.PAD || device == Device.VISION))
                     order.add(new Attempt(Driver.SYSTEM, true, false, appsOnly ? Probe.APPS : Probe.YES));
                 else if (driver == Driver.PANVK && panvkBeforeSystem)
                     order.add(new Attempt(driver, true, false, appsOnly ? Probe.APPS : Probe.EXPERIMENTAL));
@@ -655,6 +690,51 @@ final class Gpu {
         return o;
     }
 
+    // The preference can change after a probe. The last recorded winner is
+    // not necessarily the driver running now. Keep the install stamp private.
+    static String driverSummary(Context c, File home) {
+        DriverMode mode = DriverMode.current(c);
+        File file = new File(home, DRIVER);
+        String prefix = "preference " + mode.name() + ", cached ";
+        if (!file.isFile()) return prefix + "none";
+        if (file.length() > 4096) return prefix + "invalid";
+        return prefix + cachedDriver(Kernel.lines(file), stamp(c, mode));
+    }
+
+    static String cachedDriver(List<String> saved, String currentStamp) {
+        if (saved.isEmpty()) return "none";
+        if (saved.size() < 2 || saved.size() > 3) return "invalid";
+        String mode = saved.size() == 3 ? saved.get(2) : "";
+        if (!mode.isEmpty() && !mode.equals("small") && !mode.equals("adapt")) return "invalid";
+        for (Driver driver : Driver.values()) {
+            if (driver.id.equals(saved.get(0)))
+                return driver.id + (mode.isEmpty() ? "" : "/" + mode)
+                        + (currentStamp.equals(saved.get(1)) ? " (stamp matches)" : " (stale)");
+        }
+        return "invalid";
+    }
+
+    /**
+     * Whether a saved gpu-driver record matches the current stamp and settled on a small-floor
+     * attempt (either plain {@code "small"} or the Vulkan 1.3 {@code "adapt"} fallback, which
+     * also runs with {@code Attempt.small == true}).
+     */
+    static boolean isRememberedSmallFloor(List<String> saved, String currentStamp) {
+        if (saved == null || saved.size() != 3
+                || currentStamp == null || !currentStamp.equals(saved.get(1))) return false;
+        String mode = saved.get(2);
+        return "small".equals(mode) || "adapt".equals(mode);
+    }
+
+    /** Whether this device's remembered GPU driver for the current install/mode uses small-floor mode. */
+    static boolean rememberedSmallFloor(Context c) {
+        File home = Kernel.home(c);
+        File file = new File(home, DRIVER);
+        if (!file.isFile() || file.length() > 4096) return false;
+        DriverMode mode = DriverMode.current(c);
+        return isRememberedSmallFloor(Kernel.lines(file), stamp(c, mode));
+    }
+
     static String formatRecord(Attempt a, String stamp, boolean persistMode) {
         String mode = persistMode ? a.mode() : "";
         return a.driver.id + "\n" + stamp + "\n" + (mode.isEmpty() ? "" : mode + "\n");
@@ -710,6 +790,7 @@ final class Gpu {
                 .directory(dir)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
+        if (WatchActivity.companion) b.environment().put("IDROID_COMPANION_DISPLAY", "1");
         b.environment().put("HOME", dir.getPath());
         b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
@@ -729,7 +810,7 @@ final class Gpu {
     private static boolean listens(Process p, File log, long from, String socket)
             throws InterruptedException {
         String ready = "gpu-host: listening on " + socket + "\n";
-        return BootWait.await(p, 15, () -> says(log, from, ready));
+        return BootWait.await(p, 15, BootWait.logMarker(log, from, ready));
     }
 
     /**
@@ -788,12 +869,63 @@ final class Gpu {
         // Otherwise the press highlight turns a light button and its glyph white together.
         if (device.ios() && (a.probe == Probe.YES || a.probe == Probe.EXPERIMENTAL))
             Collections.addAll(o, "--system-env", "CA_VIBRANT_CLAMP_LIMIT=1");
+        // iOS/iPadOS boots present SDR (ADATASPACE_SRGB) directly to Android with no Apple DCP
+        // hardware display-pipeline compensation LUT: pin EDR headroom to 1.0 (LCD panels like
+        // iPad14,1 lack DeviceTree EDRPotentialHeadroom/EDRReferenceHeadroom keys and otherwise
+        // climb above 1.0 during HDR media, dimming SDR UI by 1/headroom) and disable HDR
+        // display-pipeline pre-compensation so HDRProcessing does not burn an uninverted shadow
+        // lift into SDR tone-mapped frames.
+        if (device.ios()) {
+            Collections.addAll(o, "--system-env", "CA_DISPLAY_EDR_HEADROOM=1.0",
+                    "--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1");
+        }
         String rbDisable = supportsRenderBoxGpu(a) ? "RB_DISABLE_GPU=0" : "RB_DISABLE_GPU=1";
         Collections.addAll(o, "--system-env", rbDisable,
                 "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
                 "--system-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
                 "--system-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1");
+    }
+
+    /**
+     * Physical RAM threshold (6.5 GiB) at or below which Auto refresh caps to 60 Hz, matching
+     * {@link DeviceTier#LOW_RAM_BYTES} and metal2vulkan-runtime's low-RAM pool sizing.
+     */
+    static final long LOW_RAM_REFRESH_CAP_BYTES = DeviceTier.LOW_RAM_BYTES;
+
+    /**
+     * Whether Auto refresh caps to 60 Hz for this boot attempt based on GPU floor and RAM.
+     */
+    static boolean capsAutoRefreshTo60(Attempt a, long totalMemoryBytes) {
+        return capsAutoRefreshTo60(a, totalMemoryBytes, 0, false);
+    }
+
+    /**
+     * Whether Auto refresh caps to 60 Hz for this boot attempt: shares {@link DeviceTier}'s
+     * mid/low-tier policy on iPhone (small-floor GPUs, <= 6.5 GiB RAM, <= 720p screens, or
+     * mid/low CPUs) so mid/low-end phones default consistently to 2× + 60 Hz, while keeping
+     * RAM + small-floor GPU checks for other guests (so an internal 720p phone screen never
+     * caps an external 120 Hz Mac or Apple TV display).
+     */
+    static boolean capsAutoRefreshTo60(Attempt a, long totalMemoryBytes,
+                                       int shortSidePx, boolean midLowCpu) {
+        return capsAutoRefreshTo60(Device.PHONE, a, totalMemoryBytes, shortSidePx, midLowCpu);
+    }
+
+    static boolean capsAutoRefreshTo60(Device device, Attempt a, long totalMemoryBytes,
+                                       int shortSidePx, boolean midLowCpu) {
+        if (device != Device.PHONE) {
+            return DeviceTier.preferLightDisplay(totalMemoryBytes, 0, a != null && a.small, false);
+        }
+        return DeviceTier.preferLightDisplay(totalMemoryBytes, shortSidePx,
+                a != null && a.small, midLowCpu);
+    }
+
+    private static int defaultDisplayShortSide(Context c) {
+        DisplayManager dm = c.getSystemService(DisplayManager.class);
+        Display d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+        Display.Mode mode = d != null ? d.getMode() : null;
+        return mode == null ? 0 : Math.min(mode.getPhysicalWidth(), mode.getPhysicalHeight());
     }
 
     private static List<String> options(Context c, File home, String socket, Device device, Attempt a, boolean enableCamera) {
@@ -816,9 +948,17 @@ final class Gpu {
         // saver is on the guest may pace above the 60 Hz panel until saver turns off.
         // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
         // paces its frames at the limit and PanelView asks the panel for its reported rate.
-        // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
-        float allowed = allowedRate(c, device, a.small);
-        int limit = RefreshMode.current(c).hz;
+        // Keep 60 Hz on mid/low-tier phones (small-floor GPUs, <= 6.5 GiB RAM, <= 720p panels,
+        // or mid/low-tier CPUs) and on low-RAM/small-floor non-phone guests so high-refresh
+        // panels do not saturate GPU bandwidth or swap.
+        // The single visionOS framebuffer runs at the compositor's fixed 60 Hz.
+        boolean cap60 = device == Device.PHONE
+                ? capsAutoRefreshTo60(device, a, Setup.totalMemory(c),
+                        defaultDisplayShortSide(c), DeviceTier.isMidLowCpu())
+                : capsAutoRefreshTo60(device, a, Setup.totalMemory(c), 0, false);
+        float allowed = device == Device.VISION ? 60 : allowedRate(c, device, cap60);
+        boolean externalTv = device == Device.TV && ExternalDisplay.pickDisplay(c) != null;
+        int limit = device == Device.VISION ? 60 : RefreshMode.current(c, device, externalTv).hz;
         if (limit > 0 && allowed > limit) allowed = limit;
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
@@ -848,12 +988,24 @@ final class Gpu {
             this.hz = hz;
         }
 
-        static RefreshMode current(Context c) {
-            android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
-            String saved = prefs.getString(PREF, null);
-            if (saved == null) return prefs.getBoolean(LEGACY_CAP_60, false) ? HZ60 : AUTO;
+        static RefreshMode resolve(String saved, boolean legacyCap60, Device device, boolean external) {
+            if (saved == null) {
+                if (legacyCap60) return HZ60;
+                return device == Device.TV && !external ? HZ60 : AUTO;
+            }
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
+        }
+
+        static RefreshMode current(Context c) {
+            Device device = Device.current(c);
+            boolean external = device == Device.TV && ExternalDisplay.pickDisplay(c) != null;
+            return current(c, device, external);
+        }
+
+        static RefreshMode current(Context c, Device device, boolean external) {
+            return resolve(WatchSettings.string(c, PREF, null),
+                    WatchSettings.flag(c, LEGACY_CAP_60, false), device, external);
         }
 
         void save(Context c) {
@@ -873,18 +1025,20 @@ final class Gpu {
     }
 
     /**
-     * The rate the active macOS or default display may refresh at: for macOS with a
+     * The rate the guest's or default display may refresh at: for macOS or tvOS with a
      * connected presentation display, uses that external display's active mode rate
      * (capped at 60 Hz under battery saver); otherwise uses DEFAULT_DISPLAY's highest
      * mode at its current resolution at or under the peak the system allows (`saver`:
-     * capped at 60 Hz). 0 with no display.
+     * capped at 60 Hz). Rates above 120 Hz are taken only once the active mode is
+     * already above 120 Hz, so per-app 120 Hz caps do not push the guest to 144/165 Hz
+     * while idle 60 Hz modes still allow 120 Hz. 0 with no display.
      */
     static float allowedRate(Context c, boolean saver) {
         return allowedRate(c, Device.current(c), saver);
     }
 
     private static float allowedRate(Context c, Device device, boolean saver) {
-        Display d = device == Device.MAC ? MacExternalDisplay.pickDisplay(c) : null;
+        Display d = device == Device.MAC || device == Device.TV ? ExternalDisplay.pickDisplay(c) : null;
         boolean external = d != null;
         if (d == null) {
             DisplayManager dm = c.getSystemService(DisplayManager.class);
@@ -906,6 +1060,10 @@ final class Gpu {
                     && (peak == 0 || m.getRefreshRate() <= peak + 1))
                 allowed = Math.max(allowed, m.getRefreshRate());
         if (allowed == 0) allowed = peak == 0 ? active : Math.min(active, peak);
+        // Vendor per-app policies can advertise 144/165 Hz modes and peak_refresh_rate
+        // while keeping this app capped at 120 Hz; match the active mode unless it is
+        // already above 120 Hz, without letting an idle 60 Hz mode clamp 120 Hz panels.
+        if (allowed > 121f) allowed = Math.min(allowed, Math.max(120f, active));
         return allowed;
     }
 
@@ -988,6 +1146,32 @@ final class Gpu {
         File stamp = BundleAssets.stampFile(new File(c.getFilesDir(), "bundle-stamps"), from, to);
         return BundleAssets.install(
                 new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod, stamp) > 0;
+    }
+
+    private static final int CONVERTER_TIMEOUT_SECONDS = 30;
+    private static final int CONVERTER_REAP_SECONDS = 5;
+
+    /** Convert a pristine copy of our Metal client outside the guest's Extensions directory. */
+    private static boolean installConvertedBundle(Context c, Device device, File dir, File to)
+            throws IOException, InterruptedException {
+        boolean vision = device == Device.VISION;
+        String command = vision ? "vision-graphics" : "tv-graphics";
+        File source = new File(dir, vision ? "ios.bundle" : "watch.bundle");
+        if (!installBundle(c, vision ? BUNDLE : WATCH_BUNDLE, source)) return false;
+        if (vision && !installBundle(c, "assets/gpu-vision/", new File(source, "vision"))) return false;
+        File output = new File(dir, command + ".log");
+        Process p = new ProcessBuilder(Pin.wrap(
+                c.getApplicationInfo().nativeLibraryDir + "/libfwprep.so", command,
+                source.getPath(), to.getPath()))
+                .redirectErrorStream(true)
+                .redirectOutput(output)
+                .start();
+        if (BootWait.awaitProcess(p, CONVERTER_TIMEOUT_SECONDS, CONVERTER_REAP_SECONDS,
+                () -> Log.w(TAG, "fwprep Metal bundle converter did not exit after forced termination"))) {
+            return true;
+        }
+        Log.w(TAG, "cannot make the " + device.system + " Metal bundle (see " + output + ")");
+        return false;
     }
 
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */

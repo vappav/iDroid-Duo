@@ -28,7 +28,7 @@ name: APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, duo-v0.15.1]
     tags: ['v*']
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   pull_request:
@@ -46,12 +46,8 @@ concurrency:
 permissions:
   contents: read
 
-# The metallibs committed in reims-vgpu's working copy, not ones a Mac's Xcode compiles: the path
-# a Linux host always takes, and the Mac's build script then watches nothing of Xcode's, whose
-# paths and times differ from runner to runner (gpu/README.md).
 env:
-  RVG_COMMITTED_METALLIBS: 1
-  NDK_VERSION: 29.0.14206865
+  NDK_VERSION: 30.0.16248370
   XCODE_VERSION: "27.2"
 
 jobs:
@@ -67,14 +63,15 @@ jobs:
       # key as a changed one is. Not scripts/gpu-sources.sh: a change to it changes no source.
       - id: key
         run: |
-          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
+          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
-            scripts/build-location.sh \
+            scripts/build-location.sh scripts/build-hooks.sh scripts/build-daemon.sh scripts/build-stopwatch.sh \
+            scripts/test-ftvc.sh tests/host/FtvcEncoderTest.m tests/host/ftvctimingtest.c \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
           [ -n "$INPUTS" ]
-          # A fork's parts are upstream's APK's (ios-upstream): "-up2" since that job takes the
-          # pkgclient, the Mac's input daemon and the gamepad plug-in too, so older kept ones go.
-          echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)${{ github.repository != 'tiann/iDroid' && '-up2' || '' }}" >> "$GITHUB_OUTPUT"
+          # A fork's parts are upstream's APK's (ios-upstream): "-up-v0151" for v0.15.1's
+          # unified daemon, hooks, airplay encoder, stopwatch dylibs and wire-version-3 bundles.
+          echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)${{ github.repository != 'tiann/iDroid' && '-up-v0151' || '' }}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: kept
         with:
@@ -106,14 +103,19 @@ jobs:
             build/gpu/bundle-mac/reims-graphics.bundle
           key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
 
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and location daemon
+      - name: Guest hooks, unified daemon, camera provider, mirroring encoder, speaker driver, and helpers
         run: |
           scripts/build-camera.sh
+          scripts/build-airplay.sh
           scripts/build-audio.sh
           scripts/build-gamepad.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
           scripts/build-location.sh
+          scripts/build-hooks.sh
+          scripts/build-daemon.sh
+      - name: CarPlay display encoder tests
+        run: scripts/test-ftvc.sh
       - name: Metal bundles
         if: steps.bundle.outputs.cache-hit != 'true'
         run: |
@@ -124,8 +126,8 @@ jobs:
       - name: Pack
         run: |
           mkdir -p build/ios
-          tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
-            guest-location \
+          tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
+            guest-location guest-hooks guest-daemon guest-stopwatch \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
           ls -l build/ios
@@ -145,44 +147,63 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      IOS_APK: ${{ vars.IOS_APK || 'https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk' }}
+      IOS_APK: 'https://github.com/tiann/iDroid/releases/download/v0.15.1/iDroid-v0.15.1.apk'
     steps:
       - name: Upstream's APK
         run: |
           curl -fsSL --retry 3 -o upstream.apk "$IOS_APK"
           mkdir up && (cd up && unzip -q ../upstream.apk 'assets/*')
-          ls -R up/assets | head -50
+          ls -R up/assets | head -80
       - name: Pack
         run: |
           B=parts; A=up/assets
-          mkdir -p $B/camera $B/guest-audio $B/guest-audio-mac $B/guest-gamepad $B/guest-installer $B/guest-dns \
-            $B/guest-location $B/gpu/bundle $B/gpu/bundle-watch $B/gpu/bundle-mac
-          cp $A/camera/ISP.mediacapture $B/camera/
+          mkdir -p $B/camera $B/guest-airplay $B/guest-audio $B/guest-audio-mac $B/guest-gamepad \
+            $B/guest-installer/share $B/guest-dns $B/guest-location \
+            $B/guest-hooks/ios $B/guest-hooks/tvos $B/guest-daemon \
+            $B/guest-stopwatch/native-clock-phone $B/guest-stopwatch/native-clock-watch \
+            $B/gpu/bundle $B/gpu/bundle-watch $B/gpu/bundle-mac
+          cp $A/camera/ISP.mediacapture $A/daemons/idroid-camera-zoom.dylib $B/camera/
+          cp $A/airplay/H264H7.videoencoder $B/guest-airplay/
           cp -R $A/audio/iDroidAudio.driver $B/guest-audio/
           cp -R $A/audio-mac/iDroidAudio.driver $B/guest-audio-mac/
-          cp $A/daemons/idroid-installd $A/daemons/idroid-pkgclient $A/daemons/idroid-map-snapshot.dylib \
-            $A/daemons/idroid-sensors.dylib $A/daemons-mac/idroid-mac-input $B/guest-installer/
           cp -R $A/gamepad/GamepadOutput.plugin $B/guest-gamepad/
-          mkdir -p $B/guest-installer/share && cp -R $A/share/Payload $B/guest-installer/share/
-          cp $A/daemons/idroid-dns $B/guest-dns/
+          cp $A/daemons/idroid-daemon $B/guest-daemon/idroid-daemon
+          cp $A/daemons-tv/idroid-daemon $B/guest-daemon/idroid-daemon-tvos
+          cp $A/daemons/idroid-map-snapshot.dylib $A/daemons/idroid-sensors.dylib \
+            $A/daemons/idroid-airdrop.dylib $A/daemons/idroid-status-bar.dylib \
+            $A/daemons-mac/idroid-mac-input $B/guest-installer/
+          cp -R $A/share/Payload $B/guest-installer/share/
           cp $A/daemons-mac/idroid-dns $B/guest-dns/idroid-dns-mac
-          cp $A/daemons/idroid-location $B/guest-location/
+          cp $A/daemons-mac/idroid-location $B/guest-location/idroid-location-mac
+          cp $A/hooks-ios/launchdhook-idroid.dylib $A/hooks-ios/SystemHook-idroid.dylib $B/guest-hooks/ios/
+          cp $A/hooks-tvos/launchdhook-idroid.dylib $A/hooks-tvos/SystemHook-idroid.dylib $B/guest-hooks/tvos/
+          cp $A/native-clock-phone/idroid-stopwatch.dylib $B/guest-stopwatch/native-clock-phone/
+          cp $A/native-clock-watch/idroid-stopwatch.dylib $B/guest-stopwatch/native-clock-watch/
           cp -R $A/gpu/reims-graphics.bundle $B/gpu/bundle/
           cp -R $A/gpu-watch/reims-graphics.bundle $B/gpu/bundle-watch/
           cp -R $A/gpu-mac/reims-graphics.bundle $B/gpu/bundle-mac/
           # An APK keeps no modes: the programs are executable again.
           chmod -R u+rwX,go+rX $B
-          chmod 755 $B/guest-installer/idroid-* $B/guest-dns/idroid-dns* $B/guest-location/idroid-location \
+          chmod 755 $B/camera/ISP.mediacapture $B/camera/idroid-camera-zoom.dylib \
+            $B/guest-airplay/H264H7.videoencoder \
+            $B/guest-daemon/idroid-daemon $B/guest-daemon/idroid-daemon-tvos \
+            $B/guest-installer/idroid-* $B/guest-dns/idroid-dns-mac \
+            $B/guest-location/idroid-location-mac \
+            $B/guest-hooks/ios/*.dylib $B/guest-hooks/tvos/*.dylib \
+            $B/guest-stopwatch/native-clock-*/idroid-stopwatch.dylib \
             $B/guest-audio/iDroidAudio.driver/iDroidAudio \
             $B/guest-audio-mac/iDroidAudio.driver/Contents/MacOS/iDroidAudio \
-            $B/gpu/bundle/reims-graphics.bundle/reims-graphics $B/gpu/bundle-watch/reims-graphics.bundle/reims-graphics \
+            $B/gpu/bundle/reims-graphics.bundle/reims-graphics \
+            $B/gpu/bundle-watch/reims-graphics.bundle/reims-graphics \
             $B/gpu/bundle-mac/reims-graphics.bundle/Contents/MacOS/reims-graphics \
-            $B/guest-installer/share/Payload/Install.app/Install $B/guest-gamepad/GamepadOutput.plugin/GamepadOutput
+            $B/guest-installer/share/Payload/Install.app/Install \
+            $B/guest-gamepad/GamepadOutput.plugin/GamepadOutput
           find $B/guest-installer/share/Payload -path '*.appex/*' -type f ! -name '*.plist' ! -name CodeResources \
             -exec chmod 755 {} +
           mkdir -p build/ios
-          tar -cf build/ios/ios.tar -C $B camera guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
-            guest-location gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
+          tar -cf build/ios/ios.tar -C $B camera guest-airplay guest-audio guest-audio-mac guest-gamepad \
+            guest-installer guest-dns guest-location guest-hooks guest-daemon guest-stopwatch \
+            gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
           ls -l build/ios
       - uses: actions/upload-artifact@v7
@@ -208,6 +229,27 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # all of the history and its tags: the app's version (scripts/build-apk.sh)
+
+      # What `ios` has just made, or the kept one, which is kept here: saved and read on Linux
+      # alike, and only after `ios` passed. Before all that builds, so that a step that fails
+      # below does not lose them: on main, every pull request would then wait for a Mac to make
+      # them again. Kept parts that went between ios-kept's look and this (GitHub drops old
+      # caches) leave no artifact to take either, and the download fails: run it again.
+      - uses: actions/cache/restore@v6
+        id: kept
+        with:
+          path: build/ios
+          key: ${{ needs.ios-kept.outputs.key }}
+      - uses: actions/download-artifact@v8
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          name: ios
+          path: build/ios
+      - uses: actions/cache/save@v6
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: build/ios
+          key: ${{ needs.ios-kept.outputs.key }}
 
       - name: Toolchains
         run: |
@@ -264,7 +306,7 @@ jobs:
         id: driver
         with:
           path: build/gpu/driver
-          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'gpu/patches/panvk/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
+          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/libadrenotools/**', 'gpu/patches/mesa/**', 'gpu/patches/panvk/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
 
       - name: GPU sources
         if: steps.gpu-dist.outputs.cache-hit != 'true'
@@ -299,26 +341,7 @@ jobs:
       - name: ikernel
         run: scripts/build.sh
 
-      # What `ios` has just made, or the kept one, which is kept here: saved and read on Linux
-      # alike, and only after `ios` passed. Kept parts that went between ios-kept's look and this
-      # (GitHub drops old caches) leave no artifact to take either, and the download fails: run
-      # it again.
-      - uses: actions/cache/restore@v6
-        id: kept
-        with:
-          path: build/ios
-          key: ${{ needs.ios-kept.outputs.key }}
-      - uses: actions/download-artifact@v8
-        if: steps.kept.outputs.cache-hit != 'true'
-        with:
-          name: ios
-          path: build/ios
-      - uses: actions/cache/save@v6
-        if: steps.kept.outputs.cache-hit != 'true'
-        with:
-          path: build/ios
-          key: ${{ needs.ios-kept.outputs.key }}
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
+      - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
         run: |
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
@@ -387,15 +410,27 @@ jobs:
       - name: APK
         id: apk
         env:
-          VERSION_NAME: "0.11-duo"
+          VERSION_NAME: "0.15.1-duo"
         run: |
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          unzip -p build/apk/idroid.apk assets/airplay/H264H7.videoencoder |
+            cmp - build/guest-airplay/H264H7.videoencoder
+          for side in phone watch; do
+            lib="native-clock-$side/idroid-stopwatch.dylib"
+            unzip -p build/apk/idroid.apk "assets/$lib" | cmp - "build/guest-stopwatch/$lib"
+          done
           unzip -l build/apk/idroid.apk > build/apk-contents.txt
           for lib in libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so; do
             grep -q "lib/arm64-v8a/$lib\$" build/apk-contents.txt ||
               { echo "::error::APK has no lib/arm64-v8a/$lib"; exit 1; }
+          done
+          for asset in assets/daemons/idroid-daemon assets/daemons-tv/idroid-daemon \
+                       assets/hooks-ios/launchdhook-idroid.dylib assets/hooks-ios/SystemHook-idroid.dylib \
+                       assets/hooks-tvos/launchdhook-idroid.dylib assets/hooks-tvos/SystemHook-idroid.dylib; do
+            grep -q "$asset\$" build/apk-contents.txt ||
+              { echo "::error::APK has no $asset"; exit 1; }
           done
           echo "version=$(sed -n 's/^build-apk.sh: version \([^ ]*\) .*/\1/p' build/apk.log)" >> "$GITHUB_OUTPUT"
           NAME=iDroid-${GITHUB_REF_NAME//\//-}
@@ -413,17 +448,40 @@ jobs:
             java -cp "build/hid-tests:$CP" "dev.idroid.panel.${test}Test"
           done
 
-      - name: GPU driver selection
+      - name: GPU driver selection, guest failure diagnostics, locales and Send to iOS
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
-          mkdir -p build/gpu-tests
-          javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
-          java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
+          mkdir -p build/panel-tests
+          for test in GpuDriver ExitArchive Locales SendActivity; do
+            javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
+            java -cp "build/panel-tests:$CP" "dev.idroid.panel.${test}Test"
+          done
+
+      - name: Send to iOS copy
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/panel-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests tests/android/SendActivityStreamTest.java
+          java -cp "build/panel-tests:$CP" dev.idroid.panel.SendActivityStreamTest
+
+      - name: TV remote
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/tv-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/tv-tests tests/android/TvRemoteTest.java
+          java -cp "build/tv-tests:$CP" dev.idroid.panel.TvRemoteTest
 
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.NAME }}
           path: out/
+          if-no-files-found: error
+      # ikernel with its debug information, which the APK's has not: gives the lines of the host
+      # frames in a log from this build (llvm-addr2line).
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ikernel-${{ env.NAME }}
+          path: build/android/ikernel
           if-no-files-found: error
 
   # Both publishing jobs say build's result themselves: the implicit success() looks at every job
