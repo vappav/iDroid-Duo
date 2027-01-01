@@ -259,19 +259,19 @@ final class Kernel {
         boolean autoQuality = false;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
-            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            int quality = prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.DEFAULT_SCALE);
-            int points = prefs.getInt(PhoneDisplay.WIDTH, PhoneDisplay.DEFAULT_WIDTH);
-            autoQuality = quality == PhoneDisplay.AUTO
-                    && !PhoneDisplay.overrides(extra) && !PhoneDisplay.panel(extra);
-            try {
-                display = Device.phoneDisplay(c, points, quality).effective(extra);
-                // Drawn on the CPU (or on a small-floor/adapter GPU fallback when quality is Auto),
-                // every pixel is lighter: the same layout at 2x has 4/9 of 3x's. --phone-display in
-                // ikernel.args still decides either.
-                lighter = Device.phoneDisplay(c, points, 2).effective(extra);
-            } catch (IllegalArgumentException e) {
-                return launchFailed(c, boot, "Invalid phone display option", e);
+            // The iPhone Duo uses its own dual-panel geometry (PanelConfig.spec() via --panel
+            // above); apply PhoneDisplay only when --phone-display is explicitly passed in
+            // files/ikernel.args so Auto width on the cover screen does not overwrite disp0.
+            if (PhoneDisplay.overrides(extra)) {
+                android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+                int quality = prefs.getInt(PhoneDisplay.SCALE, PhoneDisplay.DEFAULT_SCALE);
+                int points = prefs.getInt(PhoneDisplay.WIDTH, PhoneDisplay.DEFAULT_WIDTH);
+                try {
+                    display = Device.phoneDisplay(c, points, quality).effective(extra);
+                    lighter = Device.phoneDisplay(c, points, 2).effective(extra);
+                } catch (IllegalArgumentException e) {
+                    return launchFailed(c, boot, "Invalid phone display option", e);
+                }
             }
         } else if (device == Device.MAC) {
             // fwprep job (in GuestFiles.install) writes the macOS display override from

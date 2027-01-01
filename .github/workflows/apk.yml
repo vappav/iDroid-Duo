@@ -404,8 +404,13 @@ jobs:
           elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
             echo "::error::a release needs the project's key (secret ANDROID_KEYSTORE)"; exit 1
           else
-            echo "::warning::no ANDROID_KEYSTORE secret: signed with a key made for this run"
+            echo "::warning::no ANDROID_KEYSTORE secret: using cached fork debug keystore"
           fi
+      - uses: actions/cache@v6
+        if: steps.key.outputs.signed != 'true'
+        with:
+          path: build/debug.keystore
+          key: idroid-duo-debug-keystore-v1
 
       - name: APK
         id: apk

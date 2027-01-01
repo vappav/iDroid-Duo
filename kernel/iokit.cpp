@@ -3902,7 +3902,12 @@ void swap_end(Swap swap) {
 extern std::mutex g_hid_lock;  // (input, below)
 }  // namespace
 
-void set_hinge(float degrees) { g_hinge = degrees; }
+void set_hinge(float degrees) {
+  g_hinge = degrees;
+  const int panel = degrees >= 90.f ? 1 : 0;
+  g_shown_panel.store(panel);
+  hostlink::power(true, static_cast<uint32_t>(panel));
+}
 
 static bool g_panel_set = false;  // by --panel; the root's device's otherwise (identity.h)
 
@@ -5902,13 +5907,19 @@ void input_from_host(const hostlink::Input& in) {
     show_panel(static_cast<int>(in.a));
     return;
   }
-  std::lock_guard<std::mutex> hold(g_hid_lock);
+  std::unique_lock<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kHinge) {
     g_hinge = in.x;
     g_hinge_speed = in.y;
     g_hinge_state = in.a;
     g_hinge_phase = in.b;
     if (HidService* d = hid_service_for(kUsagePageSensor, kUsageHinge)) hinge_event(*d);
+    if (g_hinge_speed == 0 && g_panel_on &&
+        g_panel_on[0].load(std::memory_order_acquire) == g_panel_on[1].load(std::memory_order_acquire)) {
+      const int panel = g_hinge >= 90.f ? 1 : 0;
+      hold.unlock();
+      show_panel(panel);
+    }
     return;
   }
   if (in.kind == hostlink::Input::kKeyboard) return hotplug_device(g_keyboards[in.slot], in.source, in.device);
@@ -7398,7 +7409,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         bool opening = !d.notify_port;
         d.notify_port = rq.nports ? rq.ports[0] : 0;
         if (opening) open_input(d);
-        if (d.usage_page == kUsagePageSensor && d.notify_port) hinge_event(d);  // where it is now
+        if (d.usage_page == kUsagePageSensor && d.usage == kUsageHinge && d.notify_port) hinge_event(d);  // where it is now
       } else if (conn && g_nodes[conn->node].cls == "IOMobileFramebufferShim" && rd.u32() == kFrameInfoType) {
         std::lock_guard<std::mutex> hold(g_frame_info.lock);
         g_frame_info.notify_port = rq.nports ? rq.ports[0] : 0;
@@ -8540,13 +8551,28 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // which the hinge alone answers (CoreMotion asks where it is before it takes its
         // events). Nothing here takes element values.
         int slot = g_nodes[cn.node].keyboard;
-        if (selector == 2 && !scalars.empty() && scalars[0] == kHinge && inband_out >= sizeof(HingeEvent) - 3) {
+        if (selector == 2 && !scalars.empty() && scalars[0] == kHinge) {
           std::lock_guard<std::mutex> hold(g_hid_lock);
           HidService* h = hid_service(cn.node);
-          if (h->usage_page == kUsagePageSensor) {
+          constexpr uint32_t kHingeBytes = offsetof(HingeEvent, pad);
+          if (h->usage_page == kUsagePageSensor && h->usage == kUsageHinge) {
             const HingeEvent q = hinge_now(g_nodes[cn.node].id, g_hinge_moving ? kPhaseChanged : kPhaseEnded);
-            obytes.assign(reinterpret_cast<const uint8_t*>(&q), reinterpret_cast<const uint8_t*>(&q + 1) - sizeof q.pad);
-            inband_out = sizeof q - sizeof q.pad;
+            if (ool_addr && ool_out) {
+              if (ool_out < kHingeBytes || !trap::copy_out(ool_addr, &q, kHingeBytes)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              ool_written = kHingeBytes;
+              inband_out = 0;
+            } else {
+              if (inband_out < kHingeBytes) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              obytes.assign(reinterpret_cast<const uint8_t*>(&q),
+                            reinterpret_cast<const uint8_t*>(&q) + kHingeBytes);
+              inband_out = kHingeBytes;
+            }
           } else {
             out.ret = kIOReturnUnsupported;
             return true;
