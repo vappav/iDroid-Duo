@@ -2579,14 +2579,21 @@ int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free
   const ShedLevels levels = shed_levels(total_kb);
   if (pct < levels.severe_pct) return 16;
   if (pct < levels.ondemand_pct) return 8;
-  if (pct >= 35 || early_appex <= 16) return 0;
+  // On > 6.5 GiB hosts (e.g. 12 GB phones), ZRAM holds substantial swap even with 2.9-4.0 GB
+  // of MemAvailable. Shedding live widget/poster extensions at 25-34% free RAM causes chronod
+  // and PosterBoard to respawn them in a loop, burning CPU and thermal headroom without freeing
+  // memory. Keep the tighter 35%/25% thresholds only for low-RAM hosts.
+  const bool low_ram = total_kb <= kLowRamTotalKb;
+  const long early_ceil_pct = low_ram ? 35 : 25;
+  const long swap_tight_pct = low_ram ? 25 : 40;
+  if (pct >= early_ceil_pct || early_appex <= 16) return 0;
 
   // Above the low-memory threshold, shed only the excess. With 17 live
   // extensions and high swap use, one brings the count back to 16. A full
   // batch would give chronod up to seven more extensions to restart.
   const long used = swap_total_kb > swap_free_kb && swap_free_kb >= 0
                         ? swap_total_kb - swap_free_kb : 0;
-  const int limit = used * 100 / total_kb >= 25 ? 16 : 32;
+  const int limit = used * 100 / total_kb >= swap_tight_pct ? 16 : 32;
   return std::clamp(early_appex - limit, 0, 8);
 }
 
